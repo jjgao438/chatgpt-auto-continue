@@ -16,3 +16,14 @@ Thumbs.db
 
 # uiautomation 运行日志
 @AutomationLog.txt
+
+# Local settings and scheduler state
+settings.json
+schedule_state.json
+schedule_state.tmp
+
+# Local installation artifacts
+.venv/
+*.lnk
+.installed-source-commit
+*.zip

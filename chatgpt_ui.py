@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""ChatGPT 桌面版窗口封装：定位窗口、判定限额/工作状态、发送消息。"""
+"""ChatGPT 桌面版窗口封装：定位窗口、读取会话和额度提示、发送消息。"""
 import ctypes
 import ctypes.wintypes as wt
 import time
+import re
 
-import pyperclip
 import uiautomation as auto
 
 import config
@@ -13,7 +13,14 @@ _user32 = ctypes.windll.user32
 _kernel32 = ctypes.windll.kernel32
 _psapi = ctypes.windll.psapi
 
-SW_RESTORE = 9
+NEW_CHAT_NAMES = {'new chat', 'new conversation', '新建聊天', '新聊天', '新建对话', '新对话'}
+SEND_BUTTON_NAMES = {'send', 'send message', 'send prompt', 'submit message',
+                     '发送', '发送消息', '发送提示', '发送提示词', '提交消息'}
+SEND_BUTTON_IDS = {'sendbutton', 'sendmessagebutton', 'composersubmitbutton',
+                   'composersendbutton', 'submitmessagebutton'}
+CONVERSATION_ROW_TYPES = {'ButtonControl', 'HyperlinkControl', 'ListItemControl',
+                          'TreeItemControl', 'TabItemControl', 'DataItemControl',
+                          'MenuItemControl'}
 
 
 def _silence_uiautomation_logger():
@@ -56,6 +63,7 @@ def find_chatgpt_window():
     因此可见性用 win32 IsWindowVisible 判定，不能依赖 UIA 矩形尺寸。
     """
     root = auto.GetRootControl()
+    matches = []
     for w in root.GetChildren():
         try:
             if w.ControlTypeName != 'WindowControl' or w.ClassName != config.WINDOW_CLASS:
@@ -65,18 +73,15 @@ def find_chatgpt_window():
             if not _user32.IsWindowVisible(w.NativeWindowHandle):
                 continue
             image = process_image_name(w.ProcessId).lower()
-            if not image.endswith(config.PROCESS_NAME.lower()):
+            if image.rsplit('\\', 1)[-1] != config.PROCESS_NAME.lower():
                 continue
-            return w
+            matches.append(w)
         except Exception:
             continue
-    return None
+    return matches[0] if len(matches) == 1 else None
 
 
 class ChatGPTWindow:
-    STATE_LIMITED = 'limited'   # 限额用完
-    STATE_WORKING = 'working'   # Codex 正在运行
-    STATE_IDLE = 'idle'         # 空闲（可发送）
 
     def __init__(self, window):
         self.window = window
@@ -105,128 +110,329 @@ class ChatGPTWindow:
                 rec(ch, depth + 1)
         rec(self.window, 0)
 
-    def _find_input(self):
-        """底部主输入框：排除地址栏。
+    @staticmethod
+    def _desktop_ready(hwnd):
+        """Never focus or restore the user's window, nor act on a locked desktop."""
+        if _user32.IsIconic(hwnd):
+            return False, '窗口已最小化'
+        _user32.OpenInputDesktop.restype = ctypes.c_void_p
+        desktop = _user32.OpenInputDesktop(0, False, 0x0001)
+        if not desktop:
+            return False, '桌面不可访问'
+        try:
+            name = ctypes.create_unicode_buffer(256)
+            needed = wt.DWORD()
+            if not _user32.GetUserObjectInformationW(ctypes.c_void_p(desktop), 2, name, ctypes.sizeof(name), ctypes.byref(needed)) or name.value.lower() != 'default':
+                return False, '桌面已锁定或不可确认'
+        finally:
+            _user32.CloseDesktop(ctypes.c_void_p(desktop))
+        return True, ''
 
-        最小化窗口的 UIA 矩形为 0x0，不能用窗口相对位置判断；
-        地址栏位于窗口顶部（top 通常 < 100），输入框在中下部（top > 300）。
-        """
-        found = []
+    @staticmethod
+    def _new_title(title):
+        value = (title or '').strip().casefold()
+        if value.startswith('chatgpt - '):
+            value = value[len('chatgpt - '):]
+        if value.endswith(' - chatgpt'):
+            value = value[:-len(' - chatgpt')]
+        return value in NEW_CHAT_NAMES
 
-        def on_node(ctrl):
+    def _new_chat_snapshot(self, target_title=''):
+        """Single, bounded scan of visible controls. Timeout/ambiguity fails closed."""
+        buttons, edits, send_buttons = [], [], []
+        target_rows, selected_rows, target_headers = [], [], []
+        complete = True
+        limit_hint = False
+        # Conversation navigation is restricted to visible, exact-name rows
+        # in the left sidebar; never invoke a message or search result by text.
+        window_rect = None
+        sidebar_edge = None
+        if target_title:
             try:
-                if ctrl.ControlTypeName != 'EditControl':
-                    return True
-                name = ctrl.Name or ''
-                if '地址' in name:
-                    return True
-                r = ctrl.BoundingRectangle
-                if r.top > 300 and r.width() > 200:
-                    found.append(ctrl)
+                window_rect = self.window.BoundingRectangle
+                if window_rect.width() > 0:
+                    sidebar_edge = window_rect.left + min(window_rect.width() * .32, 440)
             except Exception:
                 pass
-            return True
-
-        self._walk(on_node)
-        return found[0] if found else None
-
-    def get_state(self):
-        """返回 (state, info)。state ∈ limited / working / idle。"""
-        limit_hits, working_hits = [], []
-        working_button = False
-
-        def on_node(ctrl):
-            nonlocal working_button
+        stack = [(self.window, 0)]
+        count = 0
+        deadline = time.monotonic() + 8
+        while stack:
+            if count >= 5000 or time.monotonic() >= deadline:
+                complete = False
+                break
+            ctrl, depth = stack.pop()
+            if depth > 40:
+                complete = False
+                continue
+            count += 1
             try:
                 ctype = ctrl.ControlTypeName
-                name = ctrl.Name or ''
-                if ctype in ('TextControl', 'EditControl', 'DocumentControl'):
-                    for kw in config.LIMIT_KEYWORDS:
-                        if kw in name:
-                            limit_hits.append(name[:80])
-                            return True
-                    for kw in config.WORKING_KEYWORDS:
-                        if kw in name:
-                            working_hits.append(name[:80])
-                            return True
-                elif ctype == 'ButtonControl':
-                    for kw in config.WORKING_BUTTON_NAMES:
-                        if kw in name:
-                            working_button = True
-                            return True
+                name = (ctrl.Name or '').strip()
+                if not ctrl.IsOffscreen:
+                    if ctype in ('TextControl', 'DocumentControl') and any(key.casefold() in name.casefold() for key in config.LIMIT_KEYWORDS):
+                        limit_hint = True
+                    if ctype in ('ButtonControl', 'HyperlinkControl', 'MenuItemControl') and ctrl.IsEnabled and name.casefold() in NEW_CHAT_NAMES:
+                        buttons.append(ctrl)
+                    if ctype == 'ButtonControl':
+                        # Keep visible buttons for semantic matching and
+                        # diagnostics; an icon may have an ID but no name.
+                        send_buttons.append(ctrl)
+                    if ctype == 'EditControl':
+                        r = ctrl.BoundingRectangle
+                        if r.width() > 200 and r.top > 120 and not any(k in name.casefold() for k in ('地址', '搜索', 'search', 'address')):
+                            edits.append(ctrl)
+                    if target_title and name == target_title and sidebar_edge is not None:
+                        r = ctrl.BoundingRectangle
+                        in_sidebar = (r.width() > 0 and r.height() > 0 and
+                                      r.left >= window_rect.left and
+                                      (r.left + r.right) / 2 <= sidebar_edge and
+                                      r.top >= window_rect.top + 85)
+                        if in_sidebar and ctype in CONVERSATION_ROW_TYPES and ctrl.IsEnabled:
+                            target_rows.append(ctrl)
+                            try:
+                                if ctrl.GetSelectionItemPattern().IsSelected:
+                                    selected_rows.append(ctrl)
+                            except Exception:
+                                pass
+                        # Some clients expose the current conversation in the
+                        # top header rather than a selected sidebar item.
+                        if (ctype in ('ButtonControl', 'TextControl', 'HeaderItemControl') and
+                                r.width() > 0 and r.height() > 0 and
+                                r.left >= window_rect.left + min(window_rect.width() * .20, 360) and
+                                window_rect.top <= r.top <= window_rect.top + 110):
+                            target_headers.append(ctrl)
+                children = ctrl.GetChildren()
+                stack.extend((child, depth + 1) for child in reversed(children))
             except Exception:
-                pass
-            return True
+                complete = False
+        return {'complete': complete, 'buttons': buttons, 'edits': edits,
+                'title': self.window.Name, 'limit_hint': limit_hint,
+                'target_rows': target_rows, 'selected_rows': selected_rows, 'target_headers': target_headers,
+                'send_buttons': send_buttons}
 
-        self._walk(on_node)
-        input_box = self._find_input()
+    @staticmethod
+    def _composer(data):
+        """Only identify a writable editor; never examine its old draft."""
+        if not data['complete'] or len(data['edits']) != 1:
+            return None
+        edit = data['edits'][0]
+        return edit if edit.IsEnabled else None
 
-        if limit_hits:
-            state = self.STATE_LIMITED
-        elif working_hits or working_button:
-            state = self.STATE_WORKING
-        else:
-            state = self.STATE_IDLE
+    def inspect_new_chat(self):
+        """Read-only diagnostic; no draft-content or working-state checks."""
+        data = self._new_chat_snapshot()
+        return {'window_title': data['title'],
+                'new_chat_found': data['complete'] and len(data['buttons']) == 1,
+                'composer_found': self._composer(data) is not None,
+                'complete': data['complete']}
 
-        info = {
-            'limit_hits': limit_hits,
-            'working_hits': working_hits,
-            'working_button': working_button,
-            'input_found': input_box is not None,
-        }
-        return state, info
+    def _write_and_send(self, data, target_title, text, matches_target, ensure_running):
+        """One write, one immediate write confirmation, one post-write target scan.
 
-    # ------------------------------------------------------------------ #
-    def _ensure_visible(self):
+        The user explicitly opted into overwriting the destination composer.
+        The unrelated source conversation composer is never read or changed.
+        """
+        edit = self._composer(data)
+        if edit is None:
+            return False, '已定位目标会话，但无法唯一识别可用输入框'
+        value = edit.GetValuePattern()
+        if value is None:
+            return False, '目标输入框不支持 UIA 文本写入'
         hwnd = self.window.NativeWindowHandle
-        if _user32.IsIconic(hwnd):
-            _user32.ShowWindow(hwnd, SW_RESTORE)
-            time.sleep(0.5)
+        ensure_running()
+        if not self._desktop_ready(hwnd)[0] or not matches_target(data) or data['limit_hint']:
+            return False, '桌面不可访问或目标不明确；未发送'
+        # Overwrite only the confirmed destination composer. Do not read a
+        # replacement editor/value after Chromium recreates its DOM control.
+        value.SetValue(text)
+        if value.Value.strip() != text:
+            return False, '目标输入框写入校验失败；未调用发送按钮'
+        ensure_running()
+        fresh = self._new_chat_snapshot(target_title)
+        if not matches_target(fresh) or fresh['limit_hint']:
+            return False, '写入后目标会话无法确认，或出现额度提示；未发送'
+        # Use the current editor bounds if available, rather than requiring the
+        # newly created accessibility editor to expose the previously written value.
+        active_edit = fresh['edits'][0] if len(fresh['edits']) == 1 else edit
+        button = self._find_send_button(active_edit, fresh.get('send_buttons'))
+        if button is None or button.IsOffscreen or not button.IsEnabled:
+            return False, '消息已写入，但无法识别唯一可用的发送按钮；' + self._send_diagnostic(active_edit, fresh.get('send_buttons', []))
+        invoke = button.GetInvokePattern()
+        if invoke is None:
+            return False, '消息已写入，但发送按钮不支持安全调用'
+        ensure_running()
+        if not self._desktop_ready(hwnd)[0]:
+            return False, '桌面不可访问；未发送'
+        invoke.Invoke()
+        return True, '已调用发送按钮（请在目标会话确认服务器是否接收）'
 
-    def _find_send_button(self, edit):
-        """输入后查找发送按钮（输入框右侧、名字含 发送/send）。找不到返回 None。"""
-        er = edit.BoundingRectangle
+    def open_new_chat(self, text='', ensure_running=lambda: None):
+        """Navigate once and, optionally, send in the verified new chat."""
+        try:
+            hwnd = self.window.NativeWindowHandle
+            ready, detail = self._desktop_ready(hwnd)
+            if not ready:
+                return False, detail + '；本周期跳过'
+            data = self._new_chat_snapshot()
+            if not data['complete'] or len(data['buttons']) != 1:
+                return False, '无法唯一确认新建对话按钮；本周期跳过'
+            if data['limit_hint']:
+                return False, '当前存在额度提示；本周期跳过'
+            invoke = data['buttons'][0].GetInvokePattern()
+            if invoke is None:
+                return False, '新建对话按钮不支持安全调用'
+            ensure_running()
+            if not self._desktop_ready(hwnd)[0]:
+                return False, '桌面不可访问；本周期跳过'
+            invoke.Invoke()
+            if not text:
+                return True, '已调用新建对话按钮（未发送消息）'
+            def matches(snapshot):
+                return snapshot['complete'] and self._new_title(snapshot['title'])
+            for _ in range(3):
+                time.sleep(0.8)
+                ensure_running()
+                if not self._desktop_ready(hwnd)[0]:
+                    return False, '已请求新建对话；桌面不可访问，未发送'
+                data = self._new_chat_snapshot()
+                if matches(data) and self._composer(data) is not None and not data['limit_hint']:
+                    return self._write_and_send(data, '', text, matches, ensure_running)
+            return False, '已请求新建对话；无法确认新会话或可用输入框，未发送'
+        except Exception as exc:
+            return False, f'新建对话操作未完成：{type(exc).__name__}: {exc}'
+
+    @staticmethod
+    def _button_identity(ctrl):
+        name = (ctrl.Name or '').strip().casefold()
+        # Accessibility labels frequently include a keyboard shortcut.
+        name = re.sub(r'\s*[（(][^）)]*(?:enter|return|回车|↵)[^）)]*[）)]\s*$', '', name).strip()
+        try:
+            aid = re.sub(r'[^a-z0-9]', '', (ctrl.AutomationId or '').casefold())
+        except Exception:
+            aid = ''
+        return name, aid
+
+    @staticmethod
+    def _near_composer(ctrl, edit):
+        try:
+            er, r = edit.BoundingRectangle, ctrl.BoundingRectangle
+            return (r.right >= er.left and r.left <= er.right + 300 and
+                    r.bottom >= er.top - 160 and r.top <= er.bottom + 300)
+        except Exception:
+            return False
+
+    def _find_send_button(self, edit, candidates=None):
+        """Prefer exact send-button semantics; geometry only disambiguates."""
         found = []
-
         def on_node(ctrl):
             try:
-                if ctrl.ControlTypeName == 'ButtonControl':
-                    name = ctrl.Name or ''
-                    r = ctrl.BoundingRectangle
-                    if ('发送' in name or 'send' in name.lower()) \
-                            and r.left >= er.right - 80 and abs(r.top - er.top) <= 150:
+                if ctrl.ControlTypeName == 'ButtonControl' and ctrl.IsEnabled and not ctrl.IsOffscreen:
+                    name, aid = self._button_identity(ctrl)
+                    if name in SEND_BUTTON_NAMES or aid in SEND_BUTTON_IDS:
                         found.append(ctrl)
             except Exception:
                 pass
             return True
+        if candidates is None:
+            self._walk(on_node)
+        else:
+            for ctrl in candidates:
+                on_node(ctrl)
+        if len(found) == 1:
+            return found[0]
+        near = [ctrl for ctrl in found if self._near_composer(ctrl, edit)]
+        return near[0] if len(near) == 1 else None
 
-        self._walk(on_node)
-        return found[0] if found else None
+    def _send_diagnostic(self, edit, candidates):
+        """Log only nearby control metadata (never read draft or chat text)."""
+        rows = []
+        for ctrl in candidates:
+            if len(rows) >= 12:
+                break
+            try:
+                if self._near_composer(ctrl, edit):
+                    name, aid = self._button_identity(ctrl)
+                    rows.append(f'{name[:60] or "无名称"}/{aid[:60] or "无ID"}/' + ('可用' if ctrl.IsEnabled else '禁用'))
+            except Exception:
+                continue
+        return '输入框附近按钮：' + ('；'.join(rows) if rows else '未读取到')
 
-    def send_message(self, text):
-        """聚焦输入框 -> 清空 -> 粘贴 -> 点发送（找不到按钮则回车）。返回 (ok, detail)。"""
+    @staticmethod
+    def _is_dedicated_open(data, title):
+        if not data['complete'] or len(data['target_rows']) > 1:
+            return False
+        name = (data['title'] or '').strip()
+        return (name in (title, f'{title} - ChatGPT', f'ChatGPT - {title}') or
+                len(data['selected_rows']) == 1 or len(data['target_headers']) == 1)
+
+    @staticmethod
+    def _row_action(row):
+        """Invoke a semantic conversation row, never coordinate/keyboard click."""
         try:
-            self._ensure_visible()
+            pattern = row.GetInvokePattern()
+            if pattern is not None:
+                return pattern.Invoke
         except Exception:
             pass
-        edit = self._find_input()
-        if edit is None:
-            return False, 'input box not found'
         try:
-            edit.SetFocus()
-            time.sleep(0.2)
-            edit.Click(simulateMove=False)
-            time.sleep(0.3)
-            auto.SendKeys('{Ctrl}a')
-            time.sleep(0.2)
-            pyperclip.copy(text)
-            auto.SendKeys('{Ctrl}v')
-            time.sleep(0.5)
-            send_btn = self._find_send_button(edit)
-            if send_btn is not None:
-                send_btn.Click(simulateMove=False)
-                return True, 'clicked send button'
-            auto.SendKeys('{Enter}')
-            return True, 'pressed Enter (no send button found)'
-        except Exception as e:
-            return False, f'{type(e).__name__}: {e}'
+            pattern = row.GetSelectionItemPattern()
+            if pattern is not None:
+                return pattern.Select
+        except Exception:
+            pass
+        return None
+
+    def inspect_target(self, title=''):
+        """Read-only diagnostic of the named sidebar target (no navigation)."""
+        data = self._new_chat_snapshot(target_title=title)
+        opened = bool(title and self._is_dedicated_open(data, title))
+        found = data['complete'] and len(data['target_rows']) == 1
+        return {'window_title': data['title'], 'selected': [title] if opened else [],
+                'target_title': title, 'target_open': opened, 'target_found': found,
+                'target_ambiguous': len(data['target_rows']) > 1,
+                'complete': data['complete'], 'composer_found': self._composer(data) is not None}
+
+    def send_message(self, text):
+        return False, '旧版键盘/剪贴板发送接口已禁用'
+
+    def send_scheduled(self, title, text, reserve):
+        """Switch to the named dedicated chat, overwrite its composer, send once."""
+        try:
+            title, text = title.strip(), text.strip()
+            if not title or not text or title.casefold() in ('chatgpt', 'new chat', '新聊天', '新建聊天', '新建对话', '新对话'):
+                return False, '请使用唯一的专用会话名称，并配置消息'
+            def matches(data):
+                return self._is_dedicated_open(data, title)
+            hwnd = self.window.NativeWindowHandle
+            ready, detail = self._desktop_ready(hwnd)
+            if not ready:
+                return False, detail + '；本周期跳过'
+            data = self._new_chat_snapshot(title)
+            if not data['complete'] or data['limit_hint']:
+                return False, '当前界面不可完整确认或存在额度提示；本周期跳过'
+            if not self._is_dedicated_open(data, title):
+                if len(data['target_rows']) != 1:
+                    return False, '侧栏专用会话未找到或标题不唯一；请确认置顶标题及侧栏可见'
+                navigate = self._row_action(data['target_rows'][0])
+                if navigate is None:
+                    return False, '专用会话控件不支持安全切换'
+                reserve()
+                if not self._desktop_ready(hwnd)[0]:
+                    return False, '桌面不可访问；未切换'
+                navigate()
+                for _ in range(3):
+                    time.sleep(0.8)
+                    reserve()
+                    if not self._desktop_ready(hwnd)[0]:
+                        return False, '已请求切换；桌面不可访问，未发送'
+                    data = self._new_chat_snapshot(title)
+                    if matches(data) and not data['limit_hint'] and self._composer(data) is not None:
+                        break
+                else:
+                    return False, '已请求切换；无法确认专用会话或可用输入框，未发送'
+            if not matches(data) or data['limit_hint']:
+                return False, '无法确认专用会话；未发送'
+            return self._write_and_send(data, title, text, matches, reserve)
+        except Exception as exc:
+            return False, f'发送未完成：{type(exc).__name__}: {exc}'

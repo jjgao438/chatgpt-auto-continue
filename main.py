@@ -2,12 +2,13 @@
 """chatgpt-auto-continue 命令行入口。
 
 用法：
-    python main.py loop   # 整夜循环监测（默认）
-    python main.py once   # 立即发送一次后退出
+    python main.py loop   # 轻量定时等待（默认）
+    python main.py once   # 仅到期时执行一次，不跳过定时
 """
 import sys
 
 import config
+from single_instance import single_instance
 from applog import setup_logging
 from monitor import MonitorEngine
 
@@ -15,8 +16,8 @@ from monitor import MonitorEngine
 def main(mode='loop'):
     log = setup_logging()
     settings = config.load_settings()
-    log.info('started: mode=%s poll=%ss cooldown=%ss text=%r',
-             mode, settings['poll_interval'], settings['send_cooldown'], settings['send_text'])
+    log.info('started: mode=%s schedule=%sh',
+             mode, settings['schedule_hours'])
 
     engine = MonitorEngine(settings, on_log=log.info)
     if mode == 'once':
@@ -35,4 +36,7 @@ if __name__ == '__main__':
     if run_mode not in ('once', 'loop'):
         print('usage: python main.py [once|loop]')
         sys.exit(2)
-    sys.exit(main(run_mode))
+    with single_instance() as acquired:
+        sys.exit(main(run_mode) if acquired else 1)
+
+

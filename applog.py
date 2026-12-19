@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """统一日志：文件（logs/ 目录，按天滚动）+ 可选控制台。"""
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from pathlib import Path
 
@@ -11,8 +12,8 @@ from paths import APP_DIR
 def setup_logging(console=True):
     log_dir = APP_DIR / config.LOG_DIR
     log_dir.mkdir(exist_ok=True)
-    logfile = log_dir / f'auto_continue_{datetime.now():%Y%m%d}.log'
-    handlers = [logging.FileHandler(logfile, encoding='utf-8')]
+    logfile = log_dir / 'auto_continue.log'
+    handlers = [RotatingFileHandler(logfile, maxBytes=512 * 1024, backupCount=3, encoding='utf-8')]
     if console:
         handlers.append(logging.StreamHandler())
     logging.basicConfig(

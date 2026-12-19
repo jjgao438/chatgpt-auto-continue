@@ -1,125 +1,192 @@
-# -*- coding: utf-8 -*-
-"""监测引擎：状态轮询 + 自动发送，CLI 与托盘 GUI 共用。
-
-用法（阻塞，CLI）：
-    engine = MonitorEngine(settings)
-    engine.run()
-
-用法（后台线程，GUI）：
-    engine.start()
-    ...
-    engine.stop()
-"""
+"""Low-power scheduler: no UI Automation calls between due times."""
 import threading
-import time
-import traceback
+from contextlib import contextmanager
+from datetime import datetime
+from paths import APP_DIR
+from schedule import IntervalSchedule
 
-import uiautomation as auto
+STATE_TEXT = {'waiting': '定时等待中', 'executing': '正在执行本次任务',
+              'test_wait': '等待测试发送', 'test_success': '测试发送已调用', 'test_failed': '测试未完成',
+              'success': '上次任务已执行', 'failed': '上次任务未完成',
+              'unknown': '计时异常，已停止', 'not_found': '未找到 ChatGPT 桌面窗口',
+              'limited': '检测到额度提示', 'working': '检测到工作状态',
+              'idle': '检测空闲，待核验', 'stopped': '已停止'}
 
-from chatgpt_ui import ChatGPTWindow
-from keepawake import KeepAwake, keep_awake
 
-STATE_TEXT = {
-    ChatGPTWindow.STATE_LIMITED: '限额已用完，等待重置',
-    ChatGPTWindow.STATE_WORKING: 'Codex 工作中',
-    ChatGPTWindow.STATE_IDLE: '空闲，可发送',
-}
+@contextmanager
+def real_window():
+    """Import and initialize UIA only for a due or explicit diagnostic action."""
+    import uiautomation as auto
+    from chatgpt_ui import ChatGPTWindow
+    auto.InitializeUIAutomationInCurrentThread()
+    try:
+        yield ChatGPTWindow.find()
+    finally:
+        auto.UninitializeUIAutomationInCurrentThread()
 
 
 class MonitorEngine:
-    def __init__(self, settings, on_state=None, on_log=None):
+    # A bounded LOCAL wall-clock wait handles sleep/wake and clock changes.
+    # It does not read UI, logs, or the state file during the wait.
+    MAX_WAIT = 300
+    TEST_DELAY = 1
+
+    def __init__(self, settings, on_state=None, on_log=None, window_context=None):
         self.settings = settings
         self.on_state = on_state or (lambda state, info: None)
         self.on_log = on_log or (lambda message: None)
-        self.last_sent = 0.0
-        self.last_state = None
-        self.not_found_rounds = 0
+        self.schedule = IntervalSchedule(APP_DIR / 'schedule_state.json')
+        self.window_context = window_context or real_window
+        self._send_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = None
+        self.last_state = None
+        self.cached_due = None
 
-    # ------------------------------------------------------------------ #
     @property
     def running(self):
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def seconds(self):
+        return min(168, max(1, self.settings.get('schedule_hours', 5))) * 3600
+
+    def _state(self, state, detail=''):
+        self.last_state = state
+        self.on_state(state, {'detail': detail, 'next_due': self.cached_due})
+
     def start(self):
-        """后台线程启动。"""
         if self.running:
             return
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_guarded, daemon=True)
         self._thread.start()
 
+    def start_test(self):
+        """Explicit, user-confirmed dedicated-chat test; never starts a periodic loop."""
+        if self.running or self.settings.get('mode') != 'scheduled':
+            return False
+        if any(not self.settings.get(key, '').strip() for key in ('target_title', 'send_text')):
+            return False
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._test_guarded, daemon=True)
+        self._thread.start()
+        return True
+
+    def _test_guarded(self):
+        try:
+            self._state('test_wait', '确认后立即尝试一次；请保持 ChatGPT 窗口和侧栏打开。')
+            if self._stop_event.wait(self.TEST_DELAY):
+                self.on_log('测试已取消，未执行发送。')
+                return
+            with self._send_lock:
+                if self._stop_event.is_set():
+                    return
+                # The manually confirmed test counts as one attempt, so an
+                # imminent normal interval cannot immediately send a second time.
+                self.schedule.ensure_started()
+                self.schedule.reserve()
+                self.cached_due = self.schedule.next_due(self.seconds)
+                self._state('executing', '正在执行单次测试；定位会话，直接写入并识别发送控件。')
+                with self.window_context() as win:
+                    if win is None:
+                        result = (False, '未找到 ChatGPT 桌面窗口')
+                    elif self._stop_event.is_set():
+                        result = (False, '测试已停止')
+                    else:
+                        result = self._scheduled_send(win)
+                ok, detail = result
+                self._state('test_success' if ok else 'test_failed', detail)
+                self.on_log(f'单次测试：{detail}；下次最早尝试 {datetime.fromtimestamp(self.cached_due):%Y-%m-%d %H:%M:%S}')
+        except Exception as exc:
+            detail = f'测试异常：{type(exc).__name__}: {exc}'
+            self._state('test_failed', detail)
+            self.on_log(detail)
+        finally:
+            self._stop_event.set()
+
     def stop(self):
-        """停止后台线程。"""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=10)
-            self._thread = None
+            if not self._thread.is_alive():
+                self._thread = None
 
     def run(self):
-        """阻塞运行（CLI 用），直到 KeyboardInterrupt 或 stop()。"""
         self._stop_event.clear()
         self._run_guarded()
 
     def send_once(self):
-        """立即发送一次配置文本，返回 (ok, detail)。可在任意线程调用。"""
-        auto.InitializeUIAutomationInCurrentThread()
+        """Compatibility entry: check due time first, never force an extra action."""
         try:
-            win = ChatGPTWindow.find()
-            if win is None:
-                return False, 'ChatGPT window not found'
-            return win.send_message(self.settings.get('send_text', '继续'))
-        finally:
-            try:
-                auto.UninitializeUIAutomationInCurrentThread()
-            except Exception:
-                pass
+            self.schedule.ensure_started()
+            return self._tick()
+        except Exception as exc:
+            return False, f'计时或执行异常：{type(exc).__name__}: {exc}'
 
-    # ------------------------------------------------------------------ #
     def _run_guarded(self):
-        # uiautomation 依赖 COM，工作线程需自行初始化（主线程由库自动处理）
-        auto.InitializeUIAutomationInCurrentThread()
         try:
-            with KeepAwake():
-                self._loop()
-        finally:
-            try:
-                auto.UninitializeUIAutomationInCurrentThread()
-            except Exception:
-                pass
-
-    def _loop(self):
-        while not self._stop_event.is_set():
-            keep_awake()
-            try:
+            self.schedule.ensure_started()
+            self.cached_due = self.schedule.next_due(self.seconds)
+            self._state('waiting', '定时等待中，不扫描 ChatGPT 界面。')
+            while not self._stop_event.is_set():
+                remaining = self.cached_due - self.schedule.clock()
+                if remaining > 0:
+                    self._stop_event.wait(min(self.MAX_WAIT, remaining))
+                    continue
                 self._tick()
-            except Exception:
-                self.on_log('unexpected error:\n' + traceback.format_exc())
-            self._stop_event.wait(self.settings.get('poll_interval', 60))
+                self.cached_due = self.schedule.next_due(self.seconds)
+        except Exception as exc:
+            self._state('unknown', f'计时文件或调度异常：{type(exc).__name__}: {exc}')
+            self.on_log(f'调度已停止：{type(exc).__name__}: {exc}')
+        finally:
+            self._stop_event.set()
 
     def _tick(self):
-        win = ChatGPTWindow.find()
-        if win is None:
-            self.not_found_rounds += 1
-            if self.not_found_rounds == 1 or self.not_found_rounds % 10 == 0:
-                self.on_log(f'ChatGPT window not found (round {self.not_found_rounds})')
-            return
-        self.not_found_rounds = 0
+        """One due attempt at most. Even a skipped or failed attempt is recorded."""
+        with self._send_lock:
+            if self._stop_event.is_set():
+                return False, '定时任务已停止'
+            if not self.schedule.due(self.seconds):
+                self.cached_due = self.schedule.next_due(self.seconds)
+                return False, 'not due'
+            # Persist BEFORE loading/locating UI. Missing windows also wait until
+            # the next cycle instead of repeatedly scanning.
+            self.schedule.reserve()
+            self.cached_due = self.schedule.next_due(self.seconds)
+            self._state('executing', '已到期，正在执行一次操作。')
+            try:
+                with self.window_context() as win:
+                    if win is None:
+                        result = (False, '未找到 ChatGPT 桌面窗口；本周期跳过。')
+                    elif self._stop_event.is_set():
+                        result = (False, '任务已停止')
+                    elif self.settings.get('mode') == 'new_chat':
+                        # Never classify the previous conversation's working state.
+                        send = self.settings.get('new_chat_send', False)
+                        text = self.settings.get('send_text', '').strip() if send else ''
+                        if send and not text:
+                            result = (False, '新建后发送需配置内容')
+                        else:
+                            result = win.open_new_chat(text, self._ensure_running)
+                    else:
+                        result = self._scheduled_send(win)
+            except Exception as exc:
+                result = (False, f'执行失败：{type(exc).__name__}: {exc}')
+            ok, detail = result
+            self._state('success' if ok else 'failed', detail)
+            self.on_log(f'{detail}；下次最早尝试 {datetime.fromtimestamp(self.cached_due):%Y-%m-%d %H:%M:%S}')
+            return result
 
-        state, info = win.get_state()
-        if state != self.last_state:
-            self.on_log(f'state -> {state} {info}')
-            self.on_state(state, info)
-            self.last_state = state
+    def _ensure_running(self):
+        if self._stop_event.is_set():
+            raise RuntimeError('任务已停止')
 
-        cooldown = self.settings.get('send_cooldown', 1800)
-        if state == ChatGPTWindow.STATE_IDLE and time.time() - self.last_sent >= cooldown:
-            text = self.settings.get('send_text', '继续')
-            self.on_log(f'idle: sending {text!r} ...')
-            ok, detail = win.send_message(text)
-            if ok:
-                self.last_sent = time.time()
-                self.on_log(f'sent OK ({detail})')
-            else:
-                self.on_log(f'send failed: {detail}')
+    def _scheduled_send(self, win):
+        # Do not classify work state or recent user input. The UI adapter
+        # validates the actual destination, composer and send control.
+        title = self.settings.get('target_title', '').strip()
+        text = self.settings.get('send_text', '').strip()
+        if not title or not text:
+            return False, '请先配置专用会话和发送内容'
+        return win.send_scheduled(title, text, self._ensure_running)
