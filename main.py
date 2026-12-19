@@ -8,6 +8,7 @@
 import sys
 
 import config
+from single_instance import single_instance
 from applog import setup_logging
 from monitor import MonitorEngine
 
@@ -35,4 +36,6 @@ if __name__ == '__main__':
     if run_mode not in ('once', 'loop'):
         print('usage: python main.py [once|loop]')
         sys.exit(2)
-    sys.exit(main(run_mode))
+    with single_instance() as acquired:
+        sys.exit(main(run_mode) if acquired else 1)
+
