@@ -235,6 +235,8 @@ class ChatGPTWindow:
     def send_scheduled(self, title, model, text, reserve):
         """Fail closed: never use the legacy clear/paste/Enter path."""
         try:
+            if title.strip().lower() in ('chatgpt', 'new chat', '新聊天', '新建聊天'):
+                return False, '请使用唯一的专用会话名称'
             hwnd = self.window.NativeWindowHandle
             # Do not restore/minimize/focus a window during scheduled operation.
             if _user32.IsIconic(hwnd):
@@ -246,8 +248,9 @@ class ChatGPTWindow:
                 return False, '桌面不可访问'
             try:
                 name = ctypes.create_unicode_buffer(256)
+                needed = wt.DWORD()
                 if not _user32.GetUserObjectInformationW(
-                        ctypes.c_void_p(desktop), 2, name, ctypes.sizeof(name), None
+                        ctypes.c_void_p(desktop), 2, name, ctypes.sizeof(name), ctypes.byref(needed)
                 ) or name.value.lower() != 'default':
                     return False, '桌面未解锁'
             finally:
@@ -276,7 +279,7 @@ class ChatGPTWindow:
                             selected.append(ctrl)
                     except Exception:
                         pass
-                if name == model and ctrl.ControlTypeName == 'ButtonControl':
+                if name == model and ctrl.ControlTypeName == 'ButtonControl' and not ctrl.IsOffscreen:
                     models.append(ctrl)
                 return True
             self._walk(inspect)
