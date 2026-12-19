@@ -12,13 +12,14 @@ import pystray
 from PIL import Image, ImageDraw
 
 import config
+from single_instance import single_instance
 from applog import setup_logging
 from monitor import MonitorEngine, STATE_TEXT
 from paths import APP_DIR
 from version import __version__
 
 APP_NAME = f'ChatGPT Auto Continue v{__version__}'
-PROJECT_URL = 'https://github.com/iYuXiaoyan/chatgpt-auto-continue'
+PROJECT_URL = 'https://github.com/jjgao438/chatgpt-auto-continue'
 
 STATE_COLORS = {
     'stopped': (120, 120, 120),
@@ -65,7 +66,7 @@ class TrayApp:
                                  APP_NAME, menu)
         self.log.info('tray app started v%s, auto_start=%s',
                       __version__, self.settings.get('auto_start', True))
-        if self.settings.get('auto_start', True):
+        if self.settings.get('auto_start', False):
             self.engine.start()
 
     # ---------------- 托盘回调 ---------------- #
@@ -73,6 +74,13 @@ class TrayApp:
         if not self.engine.running:
             return f'{APP_NAME} | 已停止'
         text = STATE_TEXT.get(self._current_state, '检测中…')
+        if self.settings.get('mode') == 'scheduled':
+            from datetime import datetime
+            try:
+                due = self.engine.schedule.next_due(max(1, self.settings['schedule_hours']) * 3600)
+                text += ' | 最早执行 ' + datetime.fromtimestamp(due).strftime('%m-%d %H:%M')
+            except Exception:
+                text += ' | 计时文件异常'
         return f'{APP_NAME} | {text}'
 
     def _toggle_text(self, item):
@@ -151,29 +159,56 @@ class TrayApp:
         ttk.Checkbutton(frm, text='启动后自动开始监测', variable=var_auto) \
             .grid(row=3, column=0, columnspan=2, sticky='w', **pad)
 
+        ttk.Label(frm, text='运行模式').grid(row=4, column=0, sticky='w', **pad)
+        var_mode = tk.StringVar(value=self.settings.get('mode', 'scheduled'))
+        ttk.Combobox(frm, textvariable=var_mode, values=('scheduled', 'legacy'),
+                     state='readonly', width=18).grid(row=4, column=1, **pad)
+        var_hours = tk.StringVar(value=str(self.settings.get('schedule_hours', 5)))
+        var_title = tk.StringVar(value=self.settings.get('target_title', ''))
+        var_model = tk.StringVar(value=self.settings.get('model_label', ''))
+        for row, label, variable in [
+            (5, '定时间隔（小时）', var_hours),
+            (6, '专用会话标题', var_title),
+            (7, '模型按钮完整名称', var_model),
+        ]:
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky='w', **pad)
+            ttk.Entry(frm, textvariable=variable, width=30).grid(row=row, column=1, **pad)
+        var_awake = tk.BooleanVar(value=self.settings.get('prevent_sleep', False))
+        ttk.Checkbutton(frm, text='原模式防止休眠（重启监测后生效）',
+                        variable=var_awake).grid(row=8, column=0, columnspan=2, **pad)
         msg = ttk.Label(frm, text='', foreground='red')
-        msg.grid(row=4, column=0, columnspan=2)
+        msg.grid(row=9, column=0, columnspan=2)
 
         def save():
             try:
                 interval = int(var_interval.get())
                 cooldown = int(var_cooldown.get())
-                assert interval >= 10 and cooldown >= 0
+                hours = int(var_hours.get())
+                assert interval >= 10 and cooldown >= 0 and hours >= 1
             except (ValueError, AssertionError):
                 msg.config(text='请输入合法数字（间隔 ≥ 10 秒）')
+                return
+            if var_mode.get() == 'scheduled' and not (
+                    var_title.get().strip() and var_model.get().strip() and var_text.get().strip()):
+                msg.config(text='定时模式需填写专用会话、模型标签和消息')
                 return
             self.settings.update({
                 'poll_interval': interval,
                 'send_cooldown': cooldown,
                 'send_text': var_text.get() or '继续',
                 'auto_start': bool(var_auto.get()),
+                'mode': var_mode.get(),
+                'schedule_hours': hours,
+                'target_title': var_title.get().strip(),
+                'model_label': var_model.get().strip(),
+                'prevent_sleep': bool(var_awake.get()),
             })
             config.save_settings(self.settings)
-            self.log.info('settings saved: %s', self.settings)
+            self.log.info('settings saved; mode=%s, interval=%sh', var_mode.get(), hours)
             root.destroy()
 
         btns = ttk.Frame(frm)
-        btns.grid(row=5, column=0, columnspan=2, pady=8)
+        btns.grid(row=10, column=0, columnspan=2, pady=8)
         ttk.Button(btns, text='保存', command=save).pack(side='left', padx=6)
         ttk.Button(btns, text='取消', command=root.destroy).pack(side='left', padx=6)
 
@@ -185,9 +220,13 @@ class TrayApp:
 
 
 def main():
-    TrayApp().run()
+    with single_instance() as acquired:
+        if not acquired:
+            return 0
+        TrayApp().run()
     return 0
 
 
 if __name__ == '__main__':
     sys.exit(main())
+
