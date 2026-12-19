@@ -230,3 +230,84 @@ class ChatGPTWindow:
             return True, 'pressed Enter (no send button found)'
         except Exception as e:
             return False, f'{type(e).__name__}: {e}'
+
+
+    def send_scheduled(self, title, model, text, reserve):
+        """Fail closed: never use the legacy clear/paste/Enter path."""
+        try:
+            hwnd = self.window.NativeWindowHandle
+            # Do not restore/minimize/focus a window during scheduled operation.
+            if _user32.IsIconic(hwnd):
+                return False, 'ChatGPT 已最小化，请恢复专用会话'
+            # A locked desktop cannot be safely used. Request only read access.
+            _user32.OpenInputDesktop.restype = ctypes.c_void_p
+            desktop = _user32.OpenInputDesktop(0, False, 0x0001)
+            if not desktop:
+                return False, '桌面不可访问'
+            try:
+                name = ctypes.create_unicode_buffer(256)
+                if not _user32.GetUserObjectInformationW(
+                        ctypes.c_void_p(desktop), 2, name, ctypes.sizeof(name), None
+                ) or name.value.lower() != 'default':
+                    return False, '桌面未解锁'
+            finally:
+                _user32.CloseDesktop(ctypes.c_void_p(desktop))
+
+            class LastInput(ctypes.Structure):
+                _fields_ = [('cbSize', wt.UINT), ('dwTime', wt.DWORD)]
+            def user_idle():
+                info = LastInput(ctypes.sizeof(LastInput), 0)
+                if not _user32.GetLastInputInfo(ctypes.byref(info)):
+                    return False
+                return ((_kernel32.GetTickCount() - info.dwTime) & 0xffffffff) >= 60000
+            if not user_idle():
+                return False, '用户近期有键鼠操作，等待空闲一分钟'
+
+            state, info = self.get_state()
+            if state != self.STATE_IDLE or not info['input_found']:
+                return False, '窗口忙碌或输入框不可用'
+
+            selected, models = [], []
+            def inspect(ctrl):
+                name = (ctrl.Name or '').strip()
+                if name == title:
+                    try:
+                        if ctrl.GetSelectionItemPattern().IsSelected:
+                            selected.append(ctrl)
+                    except Exception:
+                        pass
+                if name == model and ctrl.ControlTypeName == 'ButtonControl':
+                    models.append(ctrl)
+                return True
+            self._walk(inspect)
+            # The title must identify the active conversation, never simply a
+            # matching sidebar item. Do not guess when UIA exposes no selection.
+            title_matches = (self.window.Name or '').strip() in (
+                title, f'{title} - ChatGPT', f'ChatGPT - {title}')
+            if not title_matches and len(selected) != 1:
+                return False, '无法确认当前专用会话'
+            if len(models) != 1:
+                return False, '无法确认当前模型'
+            edit = self._find_input()
+            value = edit.GetValuePattern()
+            if value is None or value.Value.strip():
+                return False, '输入框已有内容或无法确认草稿为空'
+            # Reserve even if the subsequent UI action fails ambiguously.
+            if not user_idle():
+                return False, '用户正在操作'
+            reserve()
+            value.SetValue(text)
+            if value.Value.strip() != text:
+                return False, '未确认文本写入；请检查草稿'
+            button = self._find_send_button(edit)
+            if button is None or not button.IsEnabled:
+                return False, '未找到可用的发送按钮；请检查草稿'
+            invoke = button.GetInvokePattern()
+            if invoke is None:
+                return False, '发送按钮不支持安全调用；请检查草稿'
+            if not user_idle():
+                return False, '用户恢复操作，已停止发送；请检查草稿'
+            invoke.Invoke()
+            return True, '已调用发送按钮（服务器是否接收未验证）'
+        except Exception as exc:
+            return False, f'安全发送未完成：{type(exc).__name__}: {exc}'
