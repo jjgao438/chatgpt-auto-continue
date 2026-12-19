@@ -29,7 +29,12 @@ DEFAULT_SETTINGS = {
     'poll_interval': 60,        # 轮询间隔（秒）
     'send_text': '继续',        # 自动发送的内容
     'send_cooldown': 1800,      # 两次自动发送的最小间隔（秒），防止刷屏
-    'auto_start': True,         # 托盘程序启动后是否自动开始监测
+    'auto_start': False,        # 首次运行先配置，再手动开启
+    'mode': 'scheduled',       # scheduled 或 legacy
+    'schedule_hours': 5,
+    'target_title': '',        # 专用会话标题（需可访问性明确识别）
+    'model_label': '',         # 当前模型选择器的完整可访问名称
+    'prevent_sleep': False,
 }
 
 SETTINGS_FILE = 'settings.json'
@@ -56,3 +61,4 @@ def save_settings(settings):
     path = APP_DIR / SETTINGS_FILE
     data = {key: settings.get(key, DEFAULT_SETTINGS[key]) for key in DEFAULT_SETTINGS}
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
