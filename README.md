@@ -1,5 +1,7 @@
 # ChatGPT Auto Continue
 
+> Fork 定时模式开发版（1.2.0-dev）。以下为新增功能与限制；后续原作者说明中的默认行为和原版 EXE 不适用于定时模式。
+
 [English](#english) | [中文](#中文)
 
 当 ChatGPT 桌面版（Windows）的 5 小时用量限额重置后，自动发送「继续」，让 Codex / Agent 接着干活 -- 不用熬夜守着。
@@ -9,6 +11,46 @@ A tiny Windows tray app that watches the ChatGPT desktop app and automatically s
 ![platform](https://img.shields.io/badge/platform-Windows-0078D6) ![python](https://img.shields.io/badge/python-3.9+-3776AB) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ---
+
+
+## Fork 定时模式 / Scheduled mode (experimental)
+
+本分支加入可选的本地间隔任务（默认 5 小时），不是服务端额度重置工具。
+OpenAI 未公开确认占用额度的空消息能够提前启动下一轮 5 小时窗口；
+每条高推理消息可能计入 5 小时和每周额度。请遵守使用限制，勿以此规避限额。
+
+### Windows 源码试用
+
+1. 安装 Python 3.9+，下载本分支源码，在 PowerShell 中执行
+   `python -m pip install -r requirements.txt`，再执行 `python tray_app.py`。
+2. 打开并登录 ChatGPT 桌面版，新建一个专用会话，手动选择你希望使用的
+   模型/推理等级。不要在此会话放置工作草稿。
+3. 保持专用会话打开，运行 `python inspect_target.py` 查看窗口标题、
+   已选项及可能的模型按钮名称（只在本机控制台显示，不上传）。
+   在托盘「设置」中选择 scheduled，输入专用会话的完整标题和当前模型按钮的完整名称，
+   填写消息、间隔小时数（默认 5），保存。
+4. 点击「开始监测」。首次满足安全条件后尝试发送。定时以实际尝试时间为锚点
+   （不固定在每天 04:00 等时刻）；关闭后再打开或休眠恢复时，只补一次，
+   不追发错过的多个周期。计时保存于程序目录 `schedule_state.json`。
+5. 如需开机运行，勾选「启动后自动开始监测」，然后在 PowerShell 执行
+   `powershell -File .\install_startup.ps1`。该脚本仅安装当前用户登录后的托盘快捷方式；
+   可用 `powershell -File .\install_startup.ps1 -Remove` 移除。
+   ChatGPT 本身需已启动、登录，专用会话及模型选中；工具不会自动打开或选中它们。
+
+定时模式默认允许电脑正常睡眠。锁屏、关机、窗口最小化、键鼠最近一分钟有操作、
+会话/模型不明确、存在草稿、限额提示、模型工作中均不会发送。
+Windows UI Automation 界面支持不一致，如果无法可靠识别或调用，宁可跳过；
+若写入后无法点击发送，请手动检查草稿，工具不会回车兜底或立即重试。
+计时文件在发送动作前保存，防止崩溃后重发；计时文件损坏时应停止工具并手动检查，
+不要直接覆盖。日志中的调用成功只表示桌面按钮调用，不表示服务器确认接收或额度变化。
+原作者功能仍可通过 legacy 模式使用（旧模式有清空当前输入框的行为，请谨慎）。
+
+### 验证
+
+`python -m unittest discover -s tests -v` 测试首次运行、持续计时、重启补一次、
+损坏状态文件。Windows 实际 UI 和开机自启尚需在用户电脑端验证，
+本分支未打包 EXE。
+
 
 ## English
 
@@ -87,3 +129,4 @@ python main.py loop       :: 或命令行版
 ## License
 
 [MIT](LICENSE)
+
